@@ -126,9 +126,23 @@ class Layout:
         # If even 4 KiB-aligned placement cannot hold all __TEXT sections, keep the Mach-O header in __PRELINK_TEXT
         # (preserving LC_FUNCTION_STARTS ordering) and move non-header read-only sections into __NATIVE_RODATA.
         self.place_text()
-        const = self.roots['__DATA_CONST']
-        self.reserve('__DATA_CONST', const['va'])
-        self.reserve('__LASTDATA_CONST', align(self.end('__DATA_CONST')))
+        const_root = self.roots['__DATA_CONST']
+        const_segment = self.segment('__DATA_CONST')
+        last_const_segment = self.segment('__LASTDATA_CONST')
+        kept_const = [begin for begin, end in self.occupied
+                      if const_root['va'] <= begin < const_root['va'] + const_root['size']]
+        self.first_kept_const = min(kept_const) if kept_const else const_root['va'] + const_root['size']
+        relocate_const = align(const_root['va'] + const_segment['size']) + last_const_segment['size'] > self.first_kept_const
+        self.relocated_kernel_const = relocate_const
+        if not relocate_const:
+            self.reserve('__DATA_CONST', const_root['va'])
+            self.reserve('__LASTDATA_CONST', align(self.end('__DATA_CONST')))
+        else:
+            # The marker stays at the start of root __DATA_CONST so arm_vm_init maps
+            # the complete retained-kext __DATA_CONST range; native __DATA_CONST moves
+            # intact (with its ledger/kalloc/sdt sections) into the extended __KLDDATA
+            # container allocated below.
+            self.reserve('__LASTDATA_CONST', const_root['va'])
         # All native code follows selected kext code; XNU derives the kext-code
         # range from the start of native __TEXT_EXEC.
         code = self.roots['__TEXT_EXEC']
@@ -140,14 +154,26 @@ class Layout:
         code_end = self.end('__KLD')
         # The old kernel boot segment and prelink XML are replaceable, provided
         # no retained kext uses them. Move XML into its own mapping below.
-        if code_end > self.roots['__DATA']['va']:
-            raise ValueError(
-                f'Native code would collide with collection data: '
-                f'code_end={code_end:#x} > data_va={self.roots["__DATA"]["va"]:#x} '
-                f'(excess={code_end - self.roots["__DATA"]["va"]:#x})'
-            )
         self.roots.pop('__TEXT_BOOT_EXEC', None)
-        code['size'] = code['filesize'] = code_end - code['va']
+        root_data = self.roots['__DATA']
+        kept_data = [begin for begin, end in self.occupied
+                     if root_data['va'] <= begin < root_data['va'] + root_data['size']]
+        if code_end > root_data['va']:
+            # A release kernel that still exports every kext-visible function can
+            # overrun the original root __TEXT_EXEC end. Root __DATA commonly has a
+            # large unused prefix before its first retained kext segment; advance
+            # its start to make room without moving any retained kext address.
+            first_kept = min(kept_data) if kept_data else root_data['va'] + root_data['size']
+            new_va = align(code_end)
+            if new_va > first_kept:
+                raise ValueError('Native code would collide with collection data')
+            shrink = new_va - root_data['va']
+            root_data['va'] = new_va
+            root_data['size'] -= shrink
+            root_data['fileoff'] += shrink
+            root_data['filesize'] -= shrink
+        if code_end > code['va'] + code['size']:
+            code['size'] = code['filesize'] = code_end - code['va']
         data_deferred = self.place_data()
         link = self.roots['__LINKEDIT']
         for name in ('__LINKINFO', '__LINKEDIT'):
@@ -165,6 +191,21 @@ class Layout:
         info['fileoff'] = info['va'] - cache.base
         for name in ('__KLDDATA', '__BOOTDATA'):
             segment = self.segment(name)
+            if name == '__KLDDATA' and relocate_const:
+                # The iPhone17 fileset leaves less room in root __DATA_CONST before the first retained kext
+                # than a feature-complete non-dead-stripped native kernel needs. Place native __DATA_CONST in
+                # the extended __KLDDATA root segment allocated after the collection, keeping the original root
+                # mapping for retained kexts. XNU still receives the native segment's extent from its own load
+                # command; the __LASTDATA_CONST marker stays at the start of root __DATA_CONST so arm_vm_init
+                # computes complete retained-kext ranges instead of out-of-range ones.
+                kld_size = align(segment['size'])
+                total = kld_size + align(const_segment['size'])
+                address = self.allocate(total)
+                self.reserve(name, address)
+                self.roots[name] = dict(segment, va=address, size=total, fileoff=address - cache.base,
+                                        filesize=total)
+                self.reserve('__DATA_CONST', address + kld_size)
+                continue
             address = self.allocate(segment['size'])
             self.reserve(name, address)
             self.roots[name] = dict(segment, va=address, fileoff=address-cache.base,
